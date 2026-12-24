@@ -1317,18 +1317,22 @@ class ChitChatComponent extends HTMLElement {
         
         try {
             // Build conversation history  
+            const me = this.options.currentUser.id;
             const messages = this.messages
-                .filter(msg => ['user', 'assistant'].includes(msg.sender))
+                .filter(msg => [me, 'support'].includes(msg.sender) && msg.content)
                 .map(msg => ({
-                    role: msg.sender === 'user' ? 'user' : 'assistant',
+                    role: msg.sender === me ? 'user' : 'assistant',
                     content: msg.content
                 }));
             
-            // Add the current user message
-            messages.push({
-                role: 'user',
-                content: userMessage
-            });
+            // The current user message is normally in the history already
+            const last = messages[messages.length - 1];
+            if (!last || last.role !== 'user' || last.content !== userMessage) {
+                messages.push({
+                    role: 'user',
+                    content: userMessage
+                });
+            }
             
             console.log('[ChitChat] Conversation history:', messages);
 
@@ -1422,6 +1426,10 @@ class ChitChatComponent extends HTMLElement {
 
     // Helper method to update assistant message content
     updateAssistantMessageContent(messageId, content) {
+        // Keep the stored history in step with what is on screen
+        const stored = this.messages.find(msg => msg.id === messageId);
+        if (stored) stored.content = content;
+        
         const chatMessages = this.querySelector('chat-messages');
         const assistantMessageComponent = chatMessages.getAssistantMessage(messageId);
         

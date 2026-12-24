@@ -128,13 +128,16 @@ class OpenAIClient {
         try {
             let fullContent = '';
             let toolBuffer = ''; // Buffer for detecting TOOL_START/TOOL_END patterns
+            let pending = ''; // Partial SSE line carried over to the next read
 
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
 
-                const chunk = decoder.decode(value);
-                const lines = chunk.split('\n');
+                // A network read can end mid-line or mid-character
+                pending += decoder.decode(value, { stream: true });
+                const lines = pending.split('\n');
+                pending = lines.pop();
 
                 for (const line of lines) {
                     if (line.startsWith('data: ')) {

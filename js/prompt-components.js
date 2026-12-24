@@ -471,6 +471,12 @@ class OptionsPanel extends HTMLElement {
         return ['databricks-spaces', 'snowflake-clusters', 'llm-knowledge-bases'];
     }
 
+    addEventListenerTracked(element, event, handler) {
+        element.addEventListener(event, handler);
+        if (!this.eventListeners) this.eventListeners = [];
+        this.eventListeners.push({ element, event, handler });
+    }
+
     connectedCallback() {
         this.parseAttributes();
         this.render();
