@@ -71,16 +71,16 @@ class LlamaLLM(BaseLLM):
         """Format messages into Llama chat template."""
         prompt = "<|begin_of_text|>"
         
-        # Add system prompt if provided
+        # Merge the caller's system messages with the tool prompt
+        system_prompt = "\n\n".join(
+            [m.content for m in messages if m.role == "system"]
+            + ([system_prompt] if system_prompt else [])
+        )
         if system_prompt:
             prompt += f"<|start_header_id|>system<|end_header_id|>\n\n{system_prompt}<|eot_id|>"
         
         for message in messages:
-            if message.role == "system":
-                # Skip if we already added system prompt, otherwise include it
-                if not system_prompt:
-                    prompt += f"<|start_header_id|>system<|end_header_id|>\n\n{message.content}<|eot_id|>"
-            elif message.role == "user":
+            if message.role == "user":
                 prompt += f"<|start_header_id|>user<|end_header_id|>\n\n{message.content}<|eot_id|>"
             elif message.role == "assistant":
                 prompt += f"<|start_header_id|>assistant<|end_header_id|>\n\n{message.content}<|eot_id|>"
@@ -136,18 +136,13 @@ class NovaLLM(BaseLLM):
         """Format messages for Nova models."""
         formatted_messages = []
         
-        # Add system message with tools if provided
+        system = [{"text": m.content} for m in messages if m.role == "system"]
         if tools:
-            system_prompt = self._build_system_prompt(tools)
-            formatted_messages.append({
-                "role": "system",
-                "content": [{"text": system_prompt}]
-            })
-        
+            system.append({"text": self._build_system_prompt(tools)})
+
         # Convert other messages
         for msg in messages:
-            # Skip system messages if we already added one with tools
-            if msg.role == "system" and tools:
+            if msg.role == "system":
                 continue
             formatted_messages.append({
                 "role": msg.role,
@@ -163,6 +158,9 @@ class NovaLLM(BaseLLM):
             }
         }
         
+        if system:
+            payload["system"] = system
+
         # Always include TOOL_END as a stop sequence when tools are available
         stop_sequences = []
         if tools:

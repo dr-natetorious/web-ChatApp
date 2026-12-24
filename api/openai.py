@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 # Initialize Bedrock client
 bedrock_client = boto3.client('bedrock-runtime')
 
+# Upper bound on server tool calls per request
+MAX_TOOL_ROUNDS = 5
+
 # Create router
 router = APIRouter(tags=["chat"])
 
@@ -93,21 +96,6 @@ async def stream_chat_completion(
         except Exception:
             logger.debug("Failed to inject server-side tools; continuing without them")
 
-        # Add system instruction explaining SERVER_START/END semantics so the LLM
-        # emits whole server call blocks. This helps streaming parsers detect
-        # server tool invocations even when tokens arrive incrementally.
-        system_instruction = ChatMessage(role='system', content=(
-            "When invoking a server-side tool, emit a block exactly as follows:\n"
-            "SERVER_START\n{\"name\": \"server.<tool_name>\", \"arguments\": {...}}\nSERVER_END\n"
-            "Only the JSON between SERVER_START and SERVER_END will be parsed."
-        ))
-
-        # Prepend the system instruction to messages if not already present
-        # (avoid duplicating if client provided their own system message)
-        has_system = any(m.role == 'system' for m in request.messages)
-        if not has_system:
-            request.messages.insert(0, system_instruction)
-
         # Format messages using LLM-specific logic (same as non-streaming)
         payload = llm.format_messages(
             request.messages, 
@@ -150,233 +138,133 @@ async def stream_chat_completion(
         )
         yield f"data: {initial_chunk.model_dump_json()}\n\n"
 
-        # Stream content chunks - handle invoke_model_with_response_stream format
-        # Maintain an output buffer containing what has been generated so far
-        # so parsers can inspect cumulative text (not individual tokens only).
-        output_buffer = ""
-        for event in response['body']:
-            chunk = event.get('chunk')
-            if chunk:
-                chunk_bytes = chunk.get('bytes')
-                if chunk_bytes:
-                    chunk_data = json.loads(chunk_bytes.decode())
-                    logger.debug(f"Received streaming chunk: {chunk_data}")
-                    
-                    # Extract content based on model type
-                    content = ""
-                    finish_reason = None
-                    
-                    # For Llama models
-                    if 'generation' in chunk_data:
-                        content = chunk_data.get('generation', '')
-                        if chunk_data.get('stop_reason'):
-                            finish_reason = "stop"
-                    
-                    # For Nova models  
-                    elif 'delta' in chunk_data:
-                        delta = chunk_data['delta']
-                        if 'text' in delta:
-                            content = delta['text']
-                    
-                    # Send content chunk
-                    if content:
-                        # Append to the cumulative output buffer and parse that
-                        output_buffer += content
+        def content_chunk(text):
+            chunk_response = ChatCompletionStreamResponse(
+                id=completion_id,
+                object="chat.completion.chunk",
+                created=created,
+                model=request.model,
+                choices=[
+                    ChatCompletionStreamChoice(
+                        index=0,
+                        delta=ChatCompletionStreamChoiceDelta(content=text),
+                        finish_reason=None
+                    )
+                ]
+            )
+            return f"data: {chunk_response.model_dump_json()}\n\n"
 
-                        # Check for TOOL_START...TOOL_END blocks in the accumulated buffer
-                        parsed = parse_tool_call(output_buffer)
-                        if parsed and parsed.get('function', {}).get('name', ''):
-                            func_name = parsed['function']['name']
-                            args_json = parsed['function'].get('arguments', '{}')
-                            try:
-                                args = json.loads(args_json)
-                            except Exception:
-                                args = {}
+        # Stream content chunks - handle invoke_model_with_response_stream format.
+        # One pass per model invocation: a server tool call ends the pass and
+        # re-invokes the model with the tool result.
+        tool_rounds = 0
+        while True:
+            # Cumulative text not yet consumed by a tool block, and the full turn
+            output_buffer = ""
+            round_text = ""
+            tool_result = None
+            finish_reason = None
 
-                            # Determine whether the toolbelt supports this tool
-                            toolbelt_local = get_toolbelt(operation_policy)
+            for event in response['body']:
+                chunk = event.get('chunk')
+                if not chunk or not chunk.get('bytes'):
+                    continue
+                chunk_data = json.loads(chunk['bytes'].decode())
+                logger.debug(f"Received streaming chunk: {chunk_data}")
+
+                # Extract content based on model type
+                content = ""
+
+                # For Llama models
+                if 'generation' in chunk_data:
+                    content = chunk_data.get('generation', '')
+                    if chunk_data.get('stop_reason'):
+                        finish_reason = "stop"
+
+                # For Nova models
+                elif 'contentBlockDelta' in chunk_data:
+                    content = chunk_data['contentBlockDelta'].get('delta', {}).get('text', '')
+                elif 'messageStop' in chunk_data:
+                    finish_reason = "stop"
+
+                if content:
+                    output_buffer += content
+                    round_text += content
+
+                    # Check for TOOL_START...TOOL_END blocks in the accumulated buffer
+                    parsed = parse_tool_call(output_buffer)
+                    func_name = parsed['function'].get('name', '') if parsed else ''
+                    supported = False
+                    if func_name:
+                        output_buffer = output_buffer[output_buffer.find('TOOL_END') + len('TOOL_END'):]
+                        toolbelt_local = get_toolbelt(operation_policy)
+                        try:
+                            for t in toolbelt_local.available_tools():
+                                tname = t.function.get('name')
+                                if tname and (tname == func_name or tname == f"server.{func_name}" or func_name == tname.split('.', 1)[-1]):
+                                    supported = True
+                                    break
+                        except Exception:
                             supported = False
-                            try:
-                                available = toolbelt_local.available_tools()
-                                # available is a list of Tool objects; compare function names
-                                for t in available:
-                                    tname = t.function.get('name') if isinstance(t.function, dict) else getattr(t.function, 'name', None)
-                                    if not tname:
-                                        continue
-                                    if tname == func_name or tname == f"server.{func_name}" or func_name == tname.split('.', 1)[-1]:
-                                        supported = True
-                                        break
-                            except Exception:
-                                supported = False
 
-                            if supported:
-                                # Execute using the local toolbelt
-                                try:
-                                    exec_name = func_name
-                                    # allow both 'server.foo' and 'foo'
-                                    if exec_name.startswith('server.'):
-                                        exec_name = exec_name
-                                    result = await toolbelt_local.execute_tool(exec_name, args)
-                                except Exception as e:
-                                    result = {"success": False, "error": str(e)}
+                    if supported and tool_rounds < MAX_TOOL_ROUNDS:
+                        try:
+                            args = json.loads(parsed['function'].get('arguments', '{}'))
+                        except Exception:
+                            args = {}
+                        try:
+                            tool_result = await toolbelt_local.execute_tool(func_name, args)
+                        except Exception as e:
+                            tool_result = {"success": False, "error": str(e)}
+                        break
 
-                                # Stream back TOOL_RESULT block with the result and reprompt the model
-                                tool_result_block = f"TOOL_RESULT_START\n{json.dumps(result)}\nTOOL_RESULT_END"
-                                logger.debug(f"Streaming tool-result block: {tool_result_block}")
-                                chunk_response = ChatCompletionStreamResponse(
-                                    id=completion_id,
-                                    object="chat.completion.chunk",
-                                    created=created,
-                                    model=request.model,
-                                    choices=[
-                                        ChatCompletionStreamChoice(
-                                            index=0,
-                                            delta=ChatCompletionStreamChoiceDelta(content=tool_result_block),
-                                            finish_reason=None
-                                        )
-                                    ]
-                                )
-                                yield f"data: {chunk_response.model_dump_json()}\n\n"
+                    # Plain text and client-side tool blocks pass through unchanged
+                    yield content_chunk(content)
 
-                                # Append a system message with the tool result and re-invoke the model
-                                request.messages.append(ChatMessage(role='system', content=f"TOOL_RESULT:\n{json.dumps(result)}\nTOOL_RESULT_END"))
-                                payload = llm.format_messages(
-                                    request.messages,
-                                    max_tokens,
-                                    temperature,
-                                    top_p,
-                                    request.stop,
-                                    request.tools
-                                )
-                                logger.debug("Re-invoking model with tool result appended to messages")
-                                response = bedrock_client.invoke_model_with_response_stream(
-                                    modelId=llm.model_id,
-                                    body=json.dumps(payload),
-                                    contentType="application/json",
-                                    accept="application/json"
-                                )
-                                # restart streaming loop with the new response
-                                completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-                                created = int(time.time())
+                if finish_reason:
+                    break
 
-                                # Trim the processed block from the buffer
-                                try:
-                                    start_idx = output_buffer.find('TOOL_START')
-                                    end_idx = output_buffer.find('TOOL_END')
-                                    if start_idx != -1 and end_idx != -1:
-                                        output_buffer = output_buffer[end_idx + len('TOOL_END'):]
-                                except Exception:
-                                    output_buffer = ""
+            if tool_result is not None:
+                tool_rounds += 1
+                result_json = json.dumps(tool_result)
+                yield content_chunk(f"TOOL_RESULT_START\n{result_json}\nTOOL_RESULT_END")
+                request.messages.append(ChatMessage(role='assistant', content=round_text))
+                request.messages.append(ChatMessage(role='user', content=f"TOOL_RESULT:\n{result_json}\nTOOL_RESULT_END"))
+                payload = llm.format_messages(
+                    request.messages,
+                    max_tokens,
+                    temperature,
+                    top_p,
+                    request.stop,
+                    request.tools
+                )
+                logger.debug("Re-invoking model with tool result appended to messages")
+                response = bedrock_client.invoke_model_with_response_stream(
+                    modelId=llm.model_id,
+                    body=json.dumps(payload),
+                    contentType="application/json",
+                    accept="application/json"
+                )
+                continue
 
-                                continue
-
-                            else:
-                                # Tool not supported locally: forward the TOOL_START...TOOL_END block to client
-                                # Reconstruct the raw block to send
-                                try:
-                                    # Extract raw JSON between markers
-                                    start_idx = output_buffer.find('TOOL_START')
-                                    remainder = output_buffer[start_idx + len('TOOL_START'):]
-                                    end_idx = remainder.find('TOOL_END')
-                                    raw_json = remainder[:end_idx].strip() if (start_idx != -1 and end_idx != -1) else json.dumps({"name": func_name, "arguments": args})
-                                    forward_block = f"TOOL_START\n{raw_json}\nTOOL_END"
-                                except Exception:
-                                    forward_block = f"TOOL_START\n{json.dumps({"name": func_name, "arguments": args})}\nTOOL_END"
-
-                                logger.debug(f"Forwarding tool block to client (not supported locally): {forward_block}")
-                                chunk_response = ChatCompletionStreamResponse(
-                                    id=completion_id,
-                                    object="chat.completion.chunk",
-                                    created=created,
-                                    model=request.model,
-                                    choices=[
-                                        ChatCompletionStreamChoice(
-                                            index=0,
-                                            delta=ChatCompletionStreamChoiceDelta(content=forward_block),
-                                            finish_reason=None
-                                        )
-                                    ]
-                                )
-                                yield f"data: {chunk_response.model_dump_json()}\n\n"
-
-                                # Trim the processed block from the buffer so we don't re-send
-                                try:
-                                    start_idx = output_buffer.find('TOOL_START')
-                                    end_idx = output_buffer.find('TOOL_END')
-                                    if start_idx != -1 and end_idx != -1:
-                                        output_buffer = output_buffer[end_idx + len('TOOL_END'):]
-                                except Exception:
-                                    output_buffer = ""
-
-                                continue
-                        if parsed and parsed.get('function', {}).get('name', ''):
-                            # existing behavior for client-side TOOL_START handling
-                            func_name = parsed['function']['name']
-                            if func_name.startswith('databricks.'):
-                                _, tool_name = func_name.split('.', 1)
-                                args_json = parsed['function'].get('arguments', '{}')
-                                try:
-                                    args = json.loads(args_json)
-                                except Exception:
-                                    args = {}
-                                try:
-                                    toolbelt_local = get_toolbelt(operation_policy)
-                                    # For client-side databricks.* calls, map to server function name
-                                    result = await toolbelt_local.execute_tool(tool_name, args)
-                                except Exception as e:
-                                    result = {"success": False, "error": str(e)}
-
-                                used_block = f"TOOL_USED_START\n{json.dumps(result)}\nTOOL_USED_END"
-                                logger.debug(f"Streaming tool-used block: {used_block}")
-                                chunk_response = ChatCompletionStreamResponse(
-                                    id=completion_id,
-                                    object="chat.completion.chunk",
-                                    created=created,
-                                    model=request.model,
-                                    choices=[
-                                        ChatCompletionStreamChoice(
-                                            index=0,
-                                            delta=ChatCompletionStreamChoiceDelta(content=used_block),
-                                            finish_reason=None
-                                        )
-                                    ]
-                                )
-                                yield f"data: {chunk_response.model_dump_json()}\n\n"
-                            else:
-                                # not a databricks client tool; just forward the incremental content
-                                logger.debug(f"Streaming content: {repr(content)}")
-                                chunk_response = ChatCompletionStreamResponse(
-                                    id=completion_id,
-                                    object="chat.completion.chunk",
-                                    created=created,
-                                    model=request.model,
-                                    choices=[
-                                        ChatCompletionStreamChoice(
-                                            index=0,
-                                            delta=ChatCompletionStreamChoiceDelta(content=content),
-                                            finish_reason=None
-                                        )
-                                    ]
-                                )
-                                yield f"data: {chunk_response.model_dump_json()}\n\n"
-                    
-                    # Handle completion
-                    if finish_reason:
-                        final_chunk = ChatCompletionStreamResponse(
-                            id=completion_id,
-                            object="chat.completion.chunk",
-                            created=created,
-                            model=request.model,
-                            choices=[
-                                ChatCompletionStreamChoice(
-                                    index=0,
-                                    delta=ChatCompletionStreamChoiceDelta(),
-                                    finish_reason=finish_reason
-                                )
-                            ]
+            if finish_reason:
+                final_chunk = ChatCompletionStreamResponse(
+                    id=completion_id,
+                    object="chat.completion.chunk",
+                    created=created,
+                    model=request.model,
+                    choices=[
+                        ChatCompletionStreamChoice(
+                            index=0,
+                            delta=ChatCompletionStreamChoiceDelta(),
+                            finish_reason=finish_reason
                         )
-                        yield f"data: {final_chunk.model_dump_json()}\n\n"
-                        break        # Send final [DONE] message
+                    ]
+                )
+                yield f"data: {final_chunk.model_dump_json()}\n\n"
+            break
+
+        # Send final [DONE] message
         yield "data: [DONE]\n\n"
         
     except Exception as e:
