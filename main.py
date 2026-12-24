@@ -108,12 +108,6 @@ def setup_tracing(app: FastAPI) -> None:
     provider = TracerProvider(resource=resource)
     span_processor = BatchSpanProcessor(exporter)
     provider.add_span_processor(span_processor)
-    # Also add a SimpleSpanProcessor for immediate, synchronous export during debugging
-    try:
-        provider.add_span_processor(SimpleSpanProcessor(exporter))
-    except Exception:
-        pass
-
     trace.set_tracer_provider(provider)
     _tracer_provider = provider
 
