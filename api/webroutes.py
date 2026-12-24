@@ -13,14 +13,14 @@ async def home(request: Request):
     """
     Serve the main banking dashboard page
     """
-    return templates.TemplateResponse("index.html", {"request": request})
+    return templates.TemplateResponse(request, "index.html", {})
 
 @router.get("/dashboard", response_class=HTMLResponse)
 async def dashboard(request: Request):
     """
     Alternative route for the dashboard
     """
-    return templates.TemplateResponse("index.html", {"request": request})
+    return templates.TemplateResponse(request, "index.html", {})
 
 @router.get("/accounts", response_class=HTMLResponse)
 async def accounts(request: Request):
@@ -29,8 +29,7 @@ async def accounts(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show detailed account information
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "My Accounts",
         "active_section": "accounts"
     })
@@ -42,8 +41,7 @@ async def transfer(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show the transfer form
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Transfer Money",
         "active_section": "transfer"
     })
@@ -55,8 +53,7 @@ async def payments(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show bill payment options
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Pay Bills",
         "active_section": "payments"
     })
@@ -68,8 +65,7 @@ async def transactions(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show detailed transaction history
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Transaction History",
         "active_section": "transactions"
     })
@@ -81,8 +77,7 @@ async def statements(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show downloadable statements
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Statements",
         "active_section": "statements"
     })
@@ -94,8 +89,7 @@ async def investments(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show investment portfolio
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Investments",
         "active_section": "investments"
     })
@@ -107,8 +101,7 @@ async def help_center(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show help documentation
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Help Center",
         "active_section": "help"
     })
@@ -120,8 +113,7 @@ async def contact(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show contact information and forms
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Contact Us",
         "active_section": "contact"
     })
@@ -133,8 +125,7 @@ async def security(request: Request):
     """
     # For now, redirect to main dashboard
     # In a real app, this would show security settings and tips
-    return templates.TemplateResponse("index.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "index.html", {
         "page_title": "Security Center",
         "active_section": "security"
     })
@@ -144,8 +135,7 @@ async def claude_assistant(request: Request):
     """
     Claude AI Assistant chat interface
     """
-    return templates.TemplateResponse("prompt.html", {
-        "request": request,
+    return templates.TemplateResponse(request, "prompt.html", {
         "page_title": "Claude AI Assistant",
         "active_section": "assistant"
     })
